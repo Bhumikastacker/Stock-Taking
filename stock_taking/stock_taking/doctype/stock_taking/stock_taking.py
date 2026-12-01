@@ -8,10 +8,10 @@ import frappe
 from frappe import _
 from frappe.model.document import Document
 from datetime import timedelta
-from frappe.utils import flt, cint, nowdate, getdate, now_datetime,get_datetime
+from frappe.utils import flt, cint, nowdate, getdate, now_datetime, get_datetime
+
 
 class StockTaking(Document):
-
 
     def before_cancel(self, method=None):
         """
@@ -37,7 +37,6 @@ class StockTaking(Document):
                     ignore_permissions=True,
                 )
 
-
     def before_submit(self, method=None):
         if not self.company:
             frappe.throw(_("Company is mandatory."))
@@ -53,7 +52,6 @@ class StockTaking(Document):
 
         self.normal_dn_status = "Pending"
         self.return_dn_status = "Pending"
-
 
     def on_submit(self, method=None):
         """
@@ -225,6 +223,7 @@ def scan_barcode(code, warehouses=None):
 			"message": _("Unable to process scan."),
 		}
 
+
 def process_stock_taking(stock_taking_name):
 	"""
 	Main Stock Taking processing.
@@ -232,9 +231,9 @@ def process_stock_taking(stock_taking_name):
 	Flow:
 	1. Set both DN statuses to Process.
 	2. Analyze stock.
-	3. Create Return DN.
+	3. Create Return DN (with Promotional Scheme).
 	4. Update Return DN status.
-	5. Create Normal DN.
+	5. Create Normal DN (with Promotional Scheme).
 	6. Update Normal DN status.
 	7. Commit both DNs together.
 	8. Notify browser after processing.
@@ -479,16 +478,10 @@ def process_stock_taking(stock_taking_name):
 		# STANDALONE RETURN
 		#
 		# DO NOT AUTO SUBMIT
+		# Return DN manually submit hoga.
 		# ---------------------------------------------------------
 
 		return_dn_submitted = False
-
-		# IMPORTANT:
-		# Return DN manually submit hoga.
-		#
-		# if return_dn and not normal_dn:
-		# 	return_dn.submit()
-		# 	return_dn_submitted = True
 
 		# ---------------------------------------------------------
 		# SINGLE COMMIT
@@ -563,6 +556,7 @@ def process_stock_taking(stock_taking_name):
 
 		raise
 
+
 def get_stock_taking_warehouse_data(stock_taking):
 	"""
 	Get unique warehouses from Stock Taking warehouse child table.
@@ -572,8 +566,8 @@ def get_stock_taking_warehouse_data(stock_taking):
 
 	for row in stock_taking.warehouse or []:
 		warehouse = (
-			row.warehuose
-			or row.warehouse
+			row.get("warehuose")
+			or row.get("warehouse")
 		)
 
 		if warehouse and warehouse not in warehouses:
@@ -838,10 +832,7 @@ def analyze_stock_taking(
 		if bin_qty == physical_count:
 			continue
 
-		# -----------------------------------------------------
 		# SYSTEM > PHYSICAL
-		# -----------------------------------------------------
-
 		if bin_qty > physical_count:
 
 			issue_items.append(
@@ -853,10 +844,7 @@ def analyze_stock_taking(
 				}
 			)
 
-		# -----------------------------------------------------
 		# PHYSICAL > SYSTEM
-		# -----------------------------------------------------
-
 		elif physical_count > bin_qty:
 
 			receipt_items.append(
@@ -982,9 +970,7 @@ def get_item_delivery_rate_map(item_codes):
 
 		rate = None
 
-		# -----------------------------------------------------
 		# 1. OPENING STOCK
-		# -----------------------------------------------------
 		rate = frappe.db.sql(
 			"""
 			SELECT sed.valuation_rate
@@ -1013,9 +999,7 @@ def get_item_delivery_rate_map(item_codes):
 			)
 			continue
 
-		# -----------------------------------------------------
 		# 2. ITEM PRICE MRP
-		# -----------------------------------------------------
 		rate = frappe.db.sql(
 			"""
 			SELECT price_list_rate
@@ -1039,9 +1023,7 @@ def get_item_delivery_rate_map(item_codes):
 			)
 			continue
 
-		# -----------------------------------------------------
 		# 3. PURCHASE RECEIPT
-		# -----------------------------------------------------
 		rate = frappe.db.sql(
 			"""
 			SELECT pri.base_price_list_rate
@@ -1072,7 +1054,6 @@ def get_item_delivery_rate_map(item_codes):
 		result[item_code] = 0
 
 	return result
-
 
 
 def get_item_tax_template_for_item(
@@ -1142,155 +1123,232 @@ def get_stock_taking_customer(company):
 	return customer
 
 
+# =============================================================
+# PROMOTIONAL SCHEME / PRICING RULE
+# =============================================================
 
-def create_delivery_note(
+def get_selling_price_list(customer):
+	"""
+	Price list used for Pricing Rule matching.
+
+	Priority:
+	1. Customer default price list
+	2. Customer Group default price list
+	3. Selling Settings default price list
+	"""
+
+	price_list = frappe.db.get_value(
+		"Customer",
+		customer,
+		"default_price_list",
+	)
+
+	if not price_list:
+		customer_group = frappe.db.get_value(
+			"Customer",
+			customer,
+			"customer_group",
+		)
+
+		if customer_group:
+			price_list = frappe.db.get_value(
+				"Customer Group",
+				customer_group,
+				"default_price_list",
+			)
+
+	if not price_list:
+		price_list = frappe.db.get_single_value(
+			"Selling Settings",
+			"selling_price_list",
+		)
+
+	return price_list
+
+
+def get_stock_taking_schemes(dn):
+	"""
+	Active Promotional Schemes (selling, enabled, company, valid dates).
+
+	IMPORTANT:
+	Scheme ke Customer table wala check (is_scheme_applicable) jaan-boojhkar
+	skip kiya gaya hai, kyunki Stock Taking DN ka customer
+	(Physical Stock Adjustment) kisi scheme ki customer list me nahi hota.
+	"""
+
+	names = frappe.get_all(
+		"Promotional Scheme",
+		filters={
+			"selling": 1,
+			"disable": 0,
+			"company": dn.company,
+			"valid_from": ["<=", nowdate()],
+			"valid_upto": [">=", nowdate()],
+		},
+		pluck="name",
+		order_by="creation asc",
+	)
+
+	return [
+		frappe.get_doc("Promotional Scheme", name)
+		for name in names
+	]
+
+
+def apply_promotional_schemes(dn, is_return=0):
+	"""
+	franchise_erp ki Counter wali Promotional Scheme logic
+	(delivery_note_promotional_scheme.py) ko Stock Taking ke draft DN par lagata hai.
+
+	Kyun alag se call karna pad raha hai:
+	- Scheme ke Customer table (is_scheme_applicable) me Stock Taking ka
+	  customer (Physical Stock Adjustment) nahi hota, isliye hook se scheme
+	  kabhi nahi lagti thi. Yahan wo customer check skip hota hai.
+
+	Behavior:
+	- Jis item par scheme lagni chahiye usme lagegi, baaki me nahi.
+	- Return DN me qty temporarily positive karke scheme lagayi jati hai,
+	  phir sab rows ki qty wapas negative kar di jati hai.
+	- Error aaye to DN phir bhi ban jayega, Error Log me entry milegi.
+	"""
+
+	try:
+		from franchise_erp.custom.delivery_note_promotional_scheme import (
+			get_all_active_schemes,
+			reset_previous_promotions,
+			get_eligible_items,
+			get_applicable_slab,
+			apply_buy_n_get_x_free,
+			apply_buy_n_get_x_percent_off,
+			reset_tax_calculation_fields,
+		)
+	except Exception:
+		frappe.log_error(
+			frappe.get_traceback(),
+			"Stock Taking - Promotional Scheme Import Failed",
+		)
+		return
+
+	if not dn.items or dn.get("ignore_pricing_rule"):
+		return
+
+	try:
+		# Header fields (price list / currency)
+		price_list = get_selling_price_list(dn.customer)
+
+		company_currency = frappe.get_cached_value(
+			"Company",
+			dn.company,
+			"default_currency",
+		)
+
+		price_list_currency = (
+			frappe.db.get_value("Price List", price_list, "currency")
+			if price_list
+			else None
+		) or company_currency
+
+		dn.currency = company_currency
+		dn.conversion_rate = 1
+		dn.selling_price_list = price_list
+		dn.price_list_currency = price_list_currency
+		dn.plc_conversion_rate = 1
+
+		# Return DN: scheme logic positive qty par chalta hai
+		if is_return:
+			for row in dn.items:
+				row.qty = abs(flt(row.qty))
+
+		# Hook me apply_promotions dobara na chale
+		dn._promotion_applied = True
+
+		reset_previous_promotions(dn)
+
+		schemes = get_stock_taking_schemes(dn)
+
+		for scheme in schemes or []:
+
+			eligible_items = get_eligible_items(dn, scheme)
+
+			if not eligible_items:
+				continue
+
+			total_qty = sum(flt(i.qty) for i in eligible_items)
+
+			slab = get_applicable_slab(scheme, total_qty)
+
+			if not slab:
+				continue
+
+			if slab.custom_get_1_free:
+				apply_buy_n_get_x_free(
+					dn,
+					eligible_items,
+					int(slab.custom_enter_1),
+					int(slab.custom_free_item_no),
+				)
+
+			if slab.custom_get_50_off:
+				apply_buy_n_get_x_percent_off(
+					dn,
+					eligible_items,
+					int(slab.custom_enter_50),
+					flt(slab.custom_enter_percent),
+					getattr(slab, "custom_discount_apply_on", "Only N Items"),
+				)
+
+		reset_tax_calculation_fields(dn)
+
+		# Split / free rows me jo fields copy nahi hote unhe bharo
+		for row in dn.items:
+
+			if not flt(row.get("custom_mrp")):
+				row.custom_mrp = flt(row.price_list_rate)
+
+			row.allow_zero_valuation_rate = 1
+
+			# Scheme ka discount % custom field me bhi dikhao
+			# (free item rows me 0 hi rahega)
+			if cint(row.get("custom_is_promo_scheme")) and not cint(row.get("is_free_item")):
+				row.custom_promo_discount_percent = flt(row.discount_percentage)
+
+			if not row.get("item_tax_template"):
+				tax_template = get_item_tax_template_for_item(
+					row.item_code,
+					dn.company,
+				)
+
+				if tax_template:
+					row.item_tax_template = tax_template
+
+		dn.calculate_taxes_and_totals()
+
+	except Exception:
+		frappe.log_error(
+			frappe.get_traceback(),
+			"Stock Taking - Apply Promotional Scheme Failed",
+		)
+
+	finally:
+		# Return DN: qty wapas negative
+		if is_return:
+			for row in dn.items:
+				row.qty = -abs(flt(row.qty))
+
+
+def _build_delivery_note(
 	stock_taking,
 	items,
+	is_return=0,
 ):
 	"""
-	Create NORMAL Delivery Note in Draft.
-	"""
-
-	customer = get_stock_taking_customer(
-		stock_taking.company
-	)
-
-	if not customer:
-		frappe.throw(
-			_("Customer is not configured in Stock Taking Settings.")
-		)
-
-	if not items:
-		return None
-
-	company = stock_taking.company
-
-	abbr = frappe.db.get_value(
-		"Company",
-		company,
-		"abbr",
-	)
-
-	item_codes = list(
-		{
-			row["item_code"]
-			for row in items
-			if row.get("item_code")
-		}
-	)
-
-	mrp_map = get_item_delivery_rate_map(
-		item_codes
-	)
-
-	dn = frappe.new_doc("Delivery Note")
-
-	# ---------------------------------------------------------
-	# DELIVERY NOTE HEADER
-	# ---------------------------------------------------------
-
-	dn.customer = customer
-	dn.company = company
-	dn.is_return = 0
-	dn.return_against = None
-	dn.posting_date = getdate()
-	dn.posting_time = now_datetime().strftime("%H:%M:%S")
-	dn.set_posting_time = 0
-	dn.custom_stock_taking = stock_taking.name
-	dn.custom_abbr = abbr
-
-	# ---------------------------------------------------------
-	# ITEMS
-	# ---------------------------------------------------------
-
-	for row in items:
-
-		qty = flt(
-			row.get("qty") or 0
-		)
-
-		if qty <= 0:
-			continue
-
-		item_code = row.get("item_code")
-		warehouse = row.get("warehouse")
-
-		if not item_code or not warehouse:
-			continue
-
-		dn_item = dn.append(
-			"items",
-			{},
-		)
-
-		dn_item.item_code = item_code
-		dn_item.warehouse = warehouse
-		dn_item.qty = abs(qty)
-
-		dn_item.uom = frappe.db.get_value(
-			"Item",
-			item_code,
-			"stock_uom",
-		)
-
-		dn_item.rate = flt(
-			mrp_map.get(item_code) or 0
-		)
-
-		dn_item.price_list_rate = flt(
-			mrp_map.get(item_code) or 0
-		)
-
-		dn_item.custom_mrp = flt(
-			mrp_map.get(item_code) or 0
-		)
-
-		dn_item.allow_zero_valuation_rate = 1
-
-		serial_no = row.get("serial_no") or ""
-
-		if serial_no:
-			dn_item.serial_no = serial_no
-
-		tax_template = get_item_tax_template_for_item(
-			item_code,
-			company,
-		)
-
-		if tax_template:
-			dn_item.item_tax_template = tax_template
-
-	# ---------------------------------------------------------
-	# NOTHING TO INSERT
-	# ---------------------------------------------------------
-
-	if not dn.items:
-		return None
-
-	# ---------------------------------------------------------
-	# INSERT AS DRAFT
-	# ---------------------------------------------------------
-
-	dn.insert(
-		ignore_permissions=True,
-		ignore_mandatory=True,
-		ignore_links=True,
-	)
-
-	return dn
-
-
-def create_delivery_note_return(
-	stock_taking,
-	items,
-):
-	"""
-	Create RETURN Delivery Note in Draft.
+	Common builder for NORMAL / RETURN Delivery Note (Draft).
 
 	- Customer is fetched company-wise from Stock Taking Settings.
 	- Return quantity is negative.
 	- Rate/MRP remain positive.
 	- return_against remains blank initially.
+	- Promotional Scheme applied before insert.
 	"""
 
 	customer = get_stock_taking_customer(
@@ -1330,16 +1388,16 @@ def create_delivery_note_return(
 	dn = frappe.new_doc("Delivery Note")
 
 	# ---------------------------------------------------------
-	# RETURN DELIVERY NOTE HEADER
+	# DELIVERY NOTE HEADER
 	# ---------------------------------------------------------
 
 	dn.customer = customer
 	dn.company = company
-	dn.is_return = 1
+	dn.is_return = 1 if is_return else 0
 	dn.return_against = None
 	dn.posting_date = getdate()
 	dn.posting_time = now_datetime().strftime("%H:%M:%S")
-	dn.set_posting_time = 1
+	dn.set_posting_time = 1 if is_return else 0
 	dn.custom_stock_taking = stock_taking.name
 	dn.custom_abbr = abbr
 
@@ -1347,7 +1405,27 @@ def create_delivery_note_return(
 	# ITEMS
 	# ---------------------------------------------------------
 
+	# Return DN: serialized rows ko 1 serial = 1 row me todo,
+	# taaki scheme split karte waqt serial no na bigde.
+	build_rows = []
+
 	for row in items:
+		serials = parse_serial_numbers(row.get("serial_no"))
+
+		if is_return and len(serials) > 1:
+			for serial in serials:
+				build_rows.append(
+					{
+						"item_code": row.get("item_code"),
+						"warehouse": row.get("warehouse"),
+						"qty": 1,
+						"serial_no": serial,
+					}
+				)
+		else:
+			build_rows.append(row)
+
+	for row in build_rows:
 
 		qty = flt(
 			row.get("qty") or 0
@@ -1370,8 +1448,20 @@ def create_delivery_note_return(
 		dn_item.item_code = item_code
 		dn_item.warehouse = warehouse
 
+		item_master = frappe.db.get_value(
+			"Item",
+			item_code,
+			["item_name", "item_group", "brand", "description"],
+			as_dict=True,
+		) or {}
+
+		dn_item.item_name = item_master.get("item_name")
+		dn_item.item_group = item_master.get("item_group")
+		dn_item.brand = item_master.get("brand")
+		dn_item.description = item_master.get("description")
+
 		# Return quantity must be negative.
-		dn_item.qty = -abs(qty)
+		dn_item.qty = -abs(qty) if is_return else abs(qty)
 
 		dn_item.uom = frappe.db.get_value(
 			"Item",
@@ -1380,17 +1470,13 @@ def create_delivery_note_return(
 		)
 
 		# Rate / MRP remain positive.
-		dn_item.rate = flt(
+		mrp = flt(
 			mrp_map.get(item_code) or 0
 		)
 
-		dn_item.price_list_rate = flt(
-			mrp_map.get(item_code) or 0
-		)
-
-		dn_item.custom_mrp = flt(
-			mrp_map.get(item_code) or 0
-		)
+		dn_item.rate = mrp
+		dn_item.price_list_rate = mrp
+		dn_item.custom_mrp = mrp
 
 		dn_item.allow_zero_valuation_rate = 1
 
@@ -1415,16 +1501,185 @@ def create_delivery_note_return(
 		return None
 
 	# ---------------------------------------------------------
+	# APPLY PROMOTIONAL SCHEME
+	# ---------------------------------------------------------
+
+	apply_promotional_schemes(
+		dn,
+		is_return=is_return,
+	)
+
+	# ---------------------------------------------------------
 	# INSERT AS DRAFT
 	# ---------------------------------------------------------
 
-	dn.insert(
-		ignore_permissions=True,
-		ignore_mandatory=True,
-		ignore_links=True,
-	)
+	_insert_dn_with_retry(dn)
+
+	persist_promo_discount_percent(dn)
 
 	return dn
+
+
+def persist_promo_discount_percent(dn):
+	"""
+	Insert ke baad custom_promo_discount_percent DB me pakka set karo,
+	taaki koi hook isse 0 na kar de.
+	Sirf promo wali (non-free) rows par, jinka discount_percentage > 0 hai.
+	"""
+
+	for row in dn.items:
+
+		if not row.get("name"):
+			continue
+
+		if not cint(row.get("custom_is_promo_scheme")):
+			continue
+
+		if cint(row.get("is_free_item")):
+			continue
+
+		percent = flt(row.get("discount_percentage"))
+
+		if percent <= 0:
+			continue
+
+		frappe.db.set_value(
+			"Delivery Note Item",
+			row.name,
+			"custom_promo_discount_percent",
+			percent,
+			update_modified=False,
+		)
+
+
+def get_lock_blockers_info():
+	"""
+	Open InnoDB transactions (apne connection ke alawa) return karta hai,
+	taaki pata chale kaun lock pakad ke baitha hai.
+
+	Note: information_schema.innodb_trx ke liye DB user ko PROCESS
+	privilege chahiye. Na ho to message me wahi likha aayega.
+	"""
+
+	try:
+		rows = frappe.db.sql(
+			"""
+			SELECT
+				t.trx_mysql_thread_id AS thread_id,
+				t.trx_state,
+				t.trx_started,
+				TIMESTAMPDIFF(SECOND, t.trx_started, NOW()) AS open_seconds,
+				t.trx_rows_locked,
+				p.USER AS db_user,
+				p.COMMAND AS command,
+				p.TIME AS idle_seconds,
+				LEFT(IFNULL(t.trx_query, ''), 300) AS running_query
+			FROM information_schema.innodb_trx t
+			LEFT JOIN information_schema.processlist p
+				ON p.ID = t.trx_mysql_thread_id
+			WHERE t.trx_mysql_thread_id != CONNECTION_ID()
+			ORDER BY t.trx_started ASC
+			""",
+			as_dict=True,
+		)
+
+		if not rows:
+			return (
+				"Koi doosra open transaction nahi mila "
+				"(ya DB user ko PROCESS privilege nahi hai)."
+			)
+
+		return json.dumps(rows, indent=2, default=str)
+
+	except Exception as e:
+		return f"Blocker info nahi mil paya: {e}"
+
+
+def _insert_dn_with_retry(dn, retries=4, wait_seconds=10):
+	"""
+	Insert Delivery Note as Draft.
+
+	Agar DB lock wait timeout (1205) aaye to sirf is DN ka insert
+	savepoint tak rollback karke dobara try karta hai.
+	Pehle bane hue Return DN / status updates safe rehte hain.
+	"""
+
+	import time
+
+	# Lock wait ko is session ke liye lamba karo (default 50s)
+	try:
+		frappe.db.sql("SET SESSION innodb_lock_wait_timeout = 120")
+	except Exception:
+		pass
+
+	for attempt in range(1, retries + 1):
+
+		frappe.db.savepoint("stock_taking_dn_insert")
+
+		try:
+			dn.insert(
+				ignore_permissions=True,
+				ignore_mandatory=True,
+				ignore_links=True,
+			)
+			return dn
+
+		except frappe.QueryTimeoutError:
+
+			frappe.db.rollback(save_point="stock_taking_dn_insert")
+
+			frappe.log_error(
+				frappe.get_traceback()
+				+ "\n\n--- BLOCKING TRANSACTIONS ---\n"
+				+ get_lock_blockers_info(),
+				f"Stock Taking DN Insert Lock Timeout (attempt {attempt}/{retries})",
+			)
+
+			if attempt >= retries:
+				raise
+
+			# Reset doc so it can be inserted again cleanly
+			dn.name = None
+			dn.flags.pop("name_set", None)
+			dn.__dict__["__islocal"] = True
+
+			for child in dn.get_all_children():
+				child.name = None
+				child.__dict__["__islocal"] = True
+
+			time.sleep(wait_seconds)
+
+
+def create_delivery_note(
+	stock_taking,
+	items,
+):
+	"""
+	Create NORMAL Delivery Note in Draft
+	(with Promotional Scheme).
+	"""
+
+	return _build_delivery_note(
+		stock_taking=stock_taking,
+		items=items,
+		is_return=0,
+	)
+
+
+def create_delivery_note_return(
+	stock_taking,
+	items,
+):
+	"""
+	Create RETURN Delivery Note in Draft
+	(with Promotional Scheme).
+	"""
+
+	return _build_delivery_note(
+		stock_taking=stock_taking,
+		items=items,
+		is_return=1,
+	)
 
 
 def link_return_delivery_note(doc, method=None):
@@ -1490,17 +1745,10 @@ def link_return_delivery_note(doc, method=None):
 	return_dn.posting_time = return_dn_datetime.strftime("%H:%M:%S.%f")
 	return_dn.set_posting_time = 1
 
-	# ---------------------------------------------------------
 	# Link Return DN with Normal DN
-	# ---------------------------------------------------------
-
 	return_dn.return_against = doc.name
 
-	# ---------------------------------------------------------
-	# SAVE ONLY
-	# Return DN submit nahi hoga
-	# ---------------------------------------------------------
-
+	# SAVE ONLY - Return DN submit nahi hoga
 	return_dn.save(
 		ignore_permissions=True
 	)
@@ -1518,7 +1766,8 @@ def link_return_delivery_note(doc, method=None):
 			"return_delivery_note": return_dn.name,
 		},
 	)
- 
+
+
 def update_stock_taking_dn_timestamp(doc, method=None):
 	"""
 	Update posting timestamp immediately before submitting
